@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Editor</title>
+<meta name="description" content="Minimal text editor with a combined new-notes counter (paragraphs + Anki).">
+<style>
+  :root { --bg: #ffffff; --ink: #1d2327; color-scheme: light; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1b1d20; --ink: #e6e8ea; color-scheme: dark; }
+  }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: var(--bg); }
+  body { display: flex; flex-direction: column; }
+  #stats {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px 16px;
+    padding: 8px 20px;
+    color: var(--ink);
+    opacity: 0.6;
+    font: 0.875rem system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  #stats .sub { opacity: 0.7; }
+  textarea {
+    display: block;
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+    padding: 20px;
+    border: 0;
+    outline: 0;
+    resize: none;
+    box-sizing: border-box;
+    background: var(--bg);
+    color: var(--ink);
+    font: 1.125rem/1.75 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow-y: auto;
+  }
+</style>
+</head>
+<body>
+<div id="stats">
+  <span>New notes: <span id="total">0</span> <span class="sub" id="split"></span></span>
+  <span>Lines: <span id="lines">0</span></span>
+  <span>Characters: <span id="chars">0</span></span>
+</div>
+<textarea id="t" placeholder="Type or paste text here" autofocus></textarea>
+<script>
+  var t = document.getElementById("t");
+  var KEY = "simple-editor-text";
+
+  // Anki settings (needs the AnkiConnect add-on running in Anki)
+  var ANKI_URL = "http://127.0.0.1:8765";
+  var ANKI_QUERY = '"deck:Japanese Youtube" is:new';
+  var ANKI_REFRESH_MS = 60000;
+  var paraCount = 0;
+  var ankiCount = null;   // null = unknown / Anki not reachable
+
+  // Restore and save text
+  try { t.value = localStorage.getItem(KEY) || ""; } catch (e) {}
+  // Remove blank lines at the start. This runs before counting and saving.
+  function trimTop() {
+    var m = t.value.match(/^(\s*\n)+/);
+    if (m) t.setRangeText("", 0, m[0].length, "preserve");
+  }
+  trimTop();
+
+  // Keep the cursor's line two thirds of the way down the text box.
+  function lineHeight() { return parseFloat(getComputedStyle(t).lineHeight); }
+
+  // Empty scroll space under the text (no characters are added), so the
+  // last line can be scrolled up to the two-thirds mark.
+  function makeRoom() { t.style.paddingBottom = Math.ceil(t.clientHeight / 3) + "px"; }
+
+  // A hidden copy of the text box, used to measure how far down the cursor is.
+  var mirror = document.createElement("div");
+  mirror.setAttribute("aria-hidden", "true");
+  document.body.appendChild(mirror);
+
+  function caretBottom() {
+    var cs = getComputedStyle(t);
+    mirror.style.cssText = "position:absolute;left:0;top:0;visibility:hidden;" +
+      "box-sizing:border-box;white-space:pre-wrap;overflow-wrap:break-word;";
+    ["font", "letterSpacing", "padding", "tabSize"].forEach(function (p) { mirror.style[p] = cs[p]; });
+    mirror.style.width = t.clientWidth + "px";
+    mirror.textContent = t.value.slice(0, t.selectionEnd);
+    var mark = document.createElement("span");
+    mark.textContent = "\u200b";
+    mirror.appendChild(mark);
+    // Center of the marker plus half a line gives the bottom of the line.
+    var y = mark.offsetTop + mark.offsetHeight / 2 + lineHeight() / 2;
+    mirror.textContent = "";
+    return y;
+  }
+
+  // Scroll down or up to put the cursor at two thirds. Near the start of
+  // the text there is nothing to scroll, so the cursor sits higher.
+  function follow() {
+    t.scrollTop = Math.max(0, caretBottom() - t.clientHeight * 2 / 3);
+    lastTop = t.scrollTop;
+  }
+
+  // Total new notes = paragraphs here + new notes in Anki
+  function renderTotal() {
+    var el = document.getElementById("total");
+    var split = document.getElementById("split");
+    if (ankiCount === null) {
+      el.textContent = paraCount;
+      split.textContent = "(" + paraCount + " here + Anki offline)";
+    } else {
+      el.textContent = paraCount + ankiCount;
+      split.textContent = "(" + paraCount + " here + " + ankiCount + " in Anki)";
+    }
+  }
+
+  // Ask AnkiConnect how many new notes match the query
+  function refreshAnki() {
+    fetch(ANKI_URL, {
+      method: "POST",
+      body: JSON.stringify({ action: "findNotes", version: 6, params: { query: ANKI_QUERY } })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        ankiCount = (d && !d.error && Array.isArray(d.result)) ? d.result.length : null;
+        renderTotal();
+      })
+      .catch(function () { ankiCount = null; renderTotal(); });
+  }
+
+  // Counters
+  function count() {
+    var v = t.value, text = v.trim();
+    paraCount = text ? text.split(/\n\s*\n/).length : 0;
+    document.getElementById("lines").textContent = v ? v.split("\n").length : 0;
+    document.getElementById("chars").textContent = Array.from(v).length;
+    renderTotal();
+  }
+  // Runs on every edit, in this order.
+  function update(e) {
+    if (!e.isComposing) trimTop();
+    count();
+    try { localStorage.setItem(KEY, t.value); } catch (err) {}
+    if (!e.isComposing) follow();
+  }
+  t.addEventListener("input", update);
+  t.addEventListener("compositionend", update);
+
+  // Only let the text box scroll from the mouse wheel, touch swipes,
+  // dragging the scrollbar, or typing. Anything else (such as Alt-hover
+  // or a dictionary popup) gets undone.
+  var allowUntil = 0, lastTop = 0;
+  function allow(ms) { allowUntil = Math.max(allowUntil, performance.now() + ms); }
+
+  t.addEventListener("wheel", function () { allow(400); }, { passive: true });
+  t.addEventListener("touchstart", function () { allow(1500); }, { passive: true });
+  t.addEventListener("touchmove", function () { allow(1500); }, { passive: true });
+  t.addEventListener("touchend", function () { allow(1500); }, { passive: true });
+  t.addEventListener("pointerdown", function () { allow(1500); });
+  t.addEventListener("input", function () { allow(300); });
+  t.addEventListener("keydown", function (e) { if (!e.altKey) allow(300); });
+
+  // Set up the restored text, with the cursor at the end of it.
+  var restored = t.value.length;
+  t.setSelectionRange(restored, restored);
+  makeRoom();
+  count();
+  follow();
+
+  // Anki count: now, whenever the window regains focus, and every minute.
+  refreshAnki();
+  window.addEventListener("focus", refreshAnki);
+  setInterval(refreshAnki, ANKI_REFRESH_MS);
+
+  window.addEventListener("resize", function () { allow(300); makeRoom(); follow(); });
+
+  t.addEventListener("scroll", function () {
+    if (performance.now() <= allowUntil) { lastTop = t.scrollTop; }
+    else { t.scrollTop = lastTop; }
+  });
+
+  // The page itself never scrolls.
+  window.addEventListener("scroll", function () { window.scrollTo(0, 0); });
+  document.addEventListener("scroll", function () {
+    document.documentElement.scrollTop = 0;
+    document.body.scrollTop = 0;
+  });
+</script>
+</body>
+</html>
