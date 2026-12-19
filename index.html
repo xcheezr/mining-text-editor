@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>Editor</title>
 <meta name="description" content="Minimal text editor with a combined new-notes counter (paragraphs + Anki).">
 <style>
@@ -44,6 +45,7 @@
 </head>
 <body>
 <div id="stats">
+  <span id="status"></span>
   <span>New notes: <span id="total">0</span> <span class="sub" id="split"></span></span>
   <span>Lines: <span id="lines">0</span></span>
   <span>Characters: <span id="chars">0</span></span>
@@ -62,10 +64,10 @@
 
   // Restore and save text
   try { t.value = localStorage.getItem(KEY) || ""; } catch (e) {}
-  // Remove blank lines at the start. This runs before counting and saving.
+  // Shrink blank lines at the start to just one. This runs before counting and saving.
   function trimTop() {
     var m = t.value.match(/^(\s*\n)+/);
-    if (m) t.setRangeText("", 0, m[0].length, "preserve");
+    if (m && m[0] !== "\n") t.setRangeText("\n", 0, m[0].length, "preserve");
   }
   trimTop();
 
@@ -181,6 +183,157 @@
     if (performance.now() <= allowUntil) { lastTop = t.scrollTop; }
     else { t.scrollTop = lastTop; }
   });
+
+  // ---- Small status message in the top bar ----
+  var statusTimer = 0;
+  function setStatus(msg, ms) {
+    var s = document.getElementById("status");
+    s.textContent = msg;
+    clearTimeout(statusTimer);
+    if (ms) statusTimer = setTimeout(function () { s.textContent = ""; }, ms);
+  }
+
+  // ---- Double Ctrl: read the selected text aloud (Google TTS) ----
+  var DOUBLE_MS = 500;      // max gap between the two Ctrl presses
+  var ctrlAt = 0, ttsRun = 0, ttsAudio = null;
+
+  function langOf(s) { return /[\u3040-\u30ff\u3400-\u9fff]/.test(s) ? "ja" : "en"; }
+
+  // Google TTS accepts short texts only, so split into pieces of <= 180 chars.
+  function chunks(s) {
+    var parts = s.replace(/\s+/g, " ").match(/[^。！？!?.]+[。！？!?.]*/g) || [s];
+    var out = [], cur = "";
+    parts.forEach(function (p) {
+      while (p.length > 180) {
+        if (cur) { out.push(cur); cur = ""; }
+        out.push(p.slice(0, 180));
+        p = p.slice(180);
+      }
+      if ((cur + p).length > 180) { out.push(cur); cur = p; } else { cur += p; }
+    });
+    if (cur) out.push(cur);
+    return out.map(function (x) { return x.trim(); }).filter(Boolean);
+  }
+
+  function stopSpeech() {
+    ttsRun++;
+    if (ttsAudio) { ttsAudio.pause(); ttsAudio = null; }
+    if (window.speechSynthesis) speechSynthesis.cancel();
+  }
+
+  function speak(text) {
+    stopSpeech();
+    var run = ttsRun, lang = langOf(text), list = chunks(text), i = 0;
+
+    // Fallback to the browser's own voice if Google's audio can't load.
+    function fallback(piece, next) {
+      if (!window.speechSynthesis) return;
+      var u = new SpeechSynthesisUtterance(piece);
+      u.lang = lang === "ja" ? "ja-JP" : "en-US";
+      u.onend = next; u.onerror = next;
+      speechSynthesis.speak(u);
+    }
+    function next() {
+      if (run !== ttsRun || i >= list.length) return;
+      var piece = list[i++], failed = false;
+      var a = new Audio("https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=" +
+        lang + "&q=" + encodeURIComponent(piece));
+      ttsAudio = a;
+      function fail() {
+        if (failed || run !== ttsRun) return;
+        failed = true;
+        fallback(piece, next);
+      }
+      a.onended = next;
+      a.onerror = fail;
+      a.play().catch(fail);
+    }
+    next();
+  }
+
+  // ---- Triple Enter: translate the paragraph above the cursor ----
+  var ENTER_MS = 800;       // max gap between Enter presses
+  var enterAt = 0, enterCount = 0, blockEnterUntil = 0;
+
+  function translate(s) {
+    return fetch("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" +
+      encodeURIComponent(s))
+      .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
+      .then(function (d) {
+        return d[0].map(function (x) { return x[0] || ""; }).join("")
+          .replace(/\s*\n\s*/g, " ").trim();
+      });
+  }
+
+  function translateAbove() {
+    var v = t.value, pos = t.selectionStart;
+    // End of the paragraph above the cursor (skip blank space before the cursor).
+    var e = pos;
+    while (e > 0 && /\s/.test(v[e - 1])) e--;
+    if (e === 0) return;
+    // Start of that paragraph: right after the previous blank line.
+    var before = v.slice(0, e), s = 0, m, re = /\n[ \t\u3000]*\n/g;
+    while ((m = re.exec(before))) s = m.index + m[0].length;
+    var para = before.slice(s).trim();
+    if (!para) return;
+
+    // Remove all blank lines between the paragraph and the cursor now, so the
+    // cursor sits on the line right below it. Enter is ignored for 2 seconds
+    // so extra presses can't push the cursor down again.
+    blockEnterUntil = performance.now() + 2000;
+    allow(300);
+    t.setRangeText("\n", e, pos, "end");
+    update({ isComposing: false });
+
+    setStatus("Translating…");
+    translate(para).then(function (en) {
+      if (!en) throw new Error("empty");
+      var cur = t.value;
+      // Find the paragraph again (it may have moved if the text above changed).
+      var at = cur.slice(e - para.length, e) === para ? e : cur.indexOf(para) + para.length;
+      if (at < para.length) { setStatus("Translation failed: paragraph changed", 4000); return; }
+      var ins = "\n" + en, caret = t.selectionStart;
+      allow(300);
+      t.setRangeText(ins, at, at, "preserve");
+      if (caret === at) t.setSelectionRange(at + ins.length, at + ins.length);
+      update({ isComposing: false });
+      blockEnterUntil = Math.max(blockEnterUntil, performance.now() + 500);
+      setStatus("");
+    }).catch(function () { setStatus("Translation failed", 4000); });
+  }
+
+  t.addEventListener("keydown", function (e) {
+    var now = performance.now();
+    if (e.key === "Control") {
+      if (e.repeat) return;
+      if (now - ctrlAt < DOUBLE_MS && t.selectionStart !== t.selectionEnd) {
+        ctrlAt = 0;
+        speak(t.value.slice(t.selectionStart, t.selectionEnd));
+      } else {
+        ctrlAt = now;
+      }
+      return;
+    }
+    if (e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
+    ctrlAt = 0;
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && now < blockEnterUntil) {
+      e.preventDefault();
+      return;
+    }
+    // Enter that only confirms an IME conversion (isComposing / keyCode 229) doesn't count.
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+      enterCount = (now - enterAt < ENTER_MS ? enterCount : 0) + 1;
+      enterAt = now;
+      if (enterCount >= 3) {
+        enterCount = 0;
+        e.preventDefault();
+        translateAbove();
+      }
+    } else {
+      enterCount = 0;
+    }
+  });
+  t.addEventListener("pointerdown", function () { enterCount = 0; ctrlAt = 0; });
 
   // The page itself never scrolls.
   window.addEventListener("scroll", function () { window.scrollTo(0, 0); });
