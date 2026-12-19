@@ -255,14 +255,77 @@
   var ENTER_MS = 800;       // max gap between Enter presses
   var enterAt = 0, enterCount = 0, blockEnterUntil = 0;
 
+  // Translation uses Gemini (needs a free API key from https://aistudio.google.com/apikey,
+  // asked for once and kept in this browser). Without a key, or if Gemini fails,
+  // it falls back to the plain Google Translate web endpoint.
+  var GEMINI_MODEL = "gemini-flash-latest";   // change to any Gemini model id
+  var GEMINI_KEY_NAME = "simple-editor-gemini-key";
+  var askedForKey = false;
+
+  function getGeminiKey() {
+    var k = "";
+    try { k = localStorage.getItem(GEMINI_KEY_NAME) || ""; } catch (e) {}
+    if (!k && !askedForKey) {
+      askedForKey = true;   // ask once per page load
+      k = (prompt("Paste a Gemini API key for better translations (get one at aistudio.google.com/apikey).\nCancel to use plain Google Translate.") || "").trim();
+      if (k) { try { localStorage.setItem(GEMINI_KEY_NAME, k); } catch (e) {} }
+    }
+    return k;
+  }
+
+  // Clean up model output: no code fences, no blank lines (it must stay one paragraph).
+  function tidy(s) {
+    return s.replace(/\r/g, "").replace(/^```\w*\n?|\n?```$/g, "")
+      .split("\n").map(function (l) { return l.trim(); })
+      .filter(Boolean).join("\n");
+  }
+
+  function geminiTranslate(s, key) {
+    var prompt_ = "Translate the following text into natural, accurate English. " +
+      "Keep the original line breaks: one English line for each source line. " +
+      "Keep punctuation and quotation marks. Output only the translation, nothing else.\n\n" + s;
+    return fetch("https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL +
+      ":generateContent?key=" + encodeURIComponent(key), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: prompt_ }] }],
+        generationConfig: { temperature: 0.2 }
+      })
+    }).then(function (r) {
+      if (r.status === 400 || r.status === 401 || r.status === 403) {
+        try { localStorage.removeItem(GEMINI_KEY_NAME); } catch (e) {}
+        askedForKey = false;
+      }
+      if (!r.ok) throw new Error("gemini " + r.status);
+      return r.json();
+    }).then(function (d) {
+      var parts = d.candidates[0].content.parts;
+      return tidy(parts.map(function (p) { return p.text || ""; }).join(""));
+    });
+  }
+
+  // Fallback: translate line by line so the line breaks survive.
+  function googleTranslate(s) {
+    return Promise.all(s.split("\n").map(function (line) {
+      if (!line.trim()) return "";
+      return fetch("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" +
+        encodeURIComponent(line))
+        .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
+        .then(function (d) { return d[0].map(function (x) { return x[0] || ""; }).join("").trim(); });
+    })).then(function (lines) { return tidy(lines.join("\n")); });
+  }
+
   function translate(s) {
-    return fetch("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" +
-      encodeURIComponent(s))
-      .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); })
-      .then(function (d) {
-        return d[0].map(function (x) { return x[0] || ""; }).join("")
-          .replace(/\s*\n\s*/g, " ").trim();
-      });
+    var key = getGeminiKey();
+    if (!key) return googleTranslate(s);
+    return geminiTranslate(s, key).then(function (out) {
+      if (!out) throw new Error("empty");
+      return out;
+    }).catch(function () {
+      setStatus("Gemini failed, using Google Translate…");
+      return googleTranslate(s);
+    });
   }
 
   function translateAbove() {
