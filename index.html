@@ -25,6 +25,9 @@
     font-variant-numeric: tabular-nums;
   }
   #stats .sub { opacity: 0.7; }
+  #engines { display: flex; gap: 14px; margin-right: auto; }
+  #engines label { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+  #engines input { margin: 0; accent-color: var(--ink); cursor: pointer; }
   textarea {
     display: block;
     width: 100%;
@@ -45,6 +48,11 @@
 </head>
 <body>
 <div id="stats">
+  <span id="engines">
+    <label><input type="checkbox" value="gemini"> Gemini</label>
+    <label><input type="checkbox" value="google"> Google Translate</label>
+    <label><input type="checkbox" value="deepl"> DeepL</label>
+  </span>
   <span id="status"></span>
   <span>New notes: <span id="total">0</span> <span class="sub" id="split"></span></span>
   <span>Lines: <span id="lines">0</span></span>
@@ -316,14 +324,66 @@
     })).then(function (lines) { return tidy(lines.join("\n")); });
   }
 
+  // DeepL (needs a DeepL API key; the free plan's keys end in ":fx").
+  // NOTE: DeepL's API doesn't allow calls straight from a web page (no CORS), so this
+  // usually only works if you set DEEPL_URL to your own proxy. Otherwise it falls back.
+  var DEEPL_URL = "";   // optional: your proxy URL that forwards to DeepL's /v2/translate
+  var DEEPL_KEY_NAME = "simple-editor-deepl-key";
+  var askedForDeepl = false;
+
+  function getDeepLKey() {
+    var k = "";
+    try { k = localStorage.getItem(DEEPL_KEY_NAME) || ""; } catch (e) {}
+    if (!k && !askedForDeepl) {
+      askedForDeepl = true;
+      k = (prompt("Paste your DeepL API key.\nCancel to use plain Google Translate.") || "").trim();
+      if (k) { try { localStorage.setItem(DEEPL_KEY_NAME, k); } catch (e) {} }
+    }
+    return k;
+  }
+
+  function deeplTranslate(s, key) {
+    var url = DEEPL_URL || (/:fx$/.test(key)
+      ? "https://api-free.deepl.com/v2/translate" : "https://api.deepl.com/v2/translate");
+    return fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "DeepL-Auth-Key " + key },
+      body: JSON.stringify({ text: [s], target_lang: "EN-US" })
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) {
+        try { localStorage.removeItem(DEEPL_KEY_NAME); } catch (e) {}
+        askedForDeepl = false;
+      }
+      if (!r.ok) throw new Error("deepl " + r.status);
+      return r.json();
+    }).then(function (d) { return tidy(d.translations[0].text); });
+  }
+
+  // Which translator is selected (the checkboxes at the top). Exactly one is always on.
+  var ENGINE_KEY = "simple-editor-engine";
+  var engine = "gemini";
+  try { engine = localStorage.getItem(ENGINE_KEY) || "gemini"; } catch (e) {}
+  var engineBoxes = Array.prototype.slice.call(document.querySelectorAll("#engines input"));
+  function setEngine(name) {
+    engine = name;
+    engineBoxes.forEach(function (b) { b.checked = (b.value === name); });
+    try { localStorage.setItem(ENGINE_KEY, name); } catch (e) {}
+  }
+  engineBoxes.forEach(function (b) {
+    b.addEventListener("change", function () { setEngine(b.value); t.focus(); });
+  });
+  setEngine(engineBoxes.some(function (b) { return b.value === engine; }) ? engine : "gemini");
+
   function translate(s) {
-    var key = getGeminiKey();
-    if (!key) return googleTranslate(s);
-    return geminiTranslate(s, key).then(function (out) {
+    var key = "", run = null, name = "";
+    if (engine === "gemini") { key = getGeminiKey(); run = geminiTranslate; name = "Gemini"; }
+    else if (engine === "deepl") { key = getDeepLKey(); run = deeplTranslate; name = "DeepL"; }
+    if (!run || !key) return googleTranslate(s);
+    return run(s, key).then(function (out) {
       if (!out) throw new Error("empty");
       return out;
     }).catch(function () {
-      setStatus("Gemini failed, using Google Translate…");
+      setStatus(name + " failed, using Google Translate…");
       return googleTranslate(s);
     });
   }
