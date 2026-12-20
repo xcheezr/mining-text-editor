@@ -74,12 +74,6 @@
 
   // Restore and save text
   try { t.value = localStorage.getItem(KEY) || ""; } catch (e) {}
-  // Shrink blank lines at the start to just one. This runs before counting and saving.
-  function trimTop() {
-    var m = t.value.match(/^(\s*\n)+/);
-    if (m && m[0] !== "\n") t.setRangeText("\n", 0, m[0].length, "preserve");
-  }
-  trimTop();
 
   // The cursor stays where it is on screen while you edit: the text moves around it.
   function lineHeight() { return parseFloat(getComputedStyle(t).lineHeight); }
@@ -163,9 +157,38 @@
     document.getElementById("chars").textContent = Array.from(v).length;
     renderTotal();
   }
+  // After Ctrl+X: if the cut left blank lines between the text above and the text
+  // below, remove them so the two sit right above each other.
+  function afterCut() {
+    var v = t.value, p = t.selectionStart, a = p, b = p;
+    while (a > 0 && /\s/.test(v[a - 1])) a--;
+    while (b < v.length && /\s/.test(v[b])) b++;
+    if ((v.slice(a, b).match(/\n/g) || []).length < 2) return;   // not a whole-line cut
+    t.setRangeText(a === 0 ? "" : "\n", a, b, "end");
+  }
+
+  // After Ctrl+V: if there are several blank lines between the text above and the
+  // pasted text, reduce them to just one blank line.
+  var pasteAt = -1;
+  t.addEventListener("beforeinput", function (e) {
+    pasteAt = e.inputType === "insertFromPaste" ? t.selectionStart : -1;
+  });
+  function afterPaste() {
+    if (pasteAt < 0) return;
+    var v = t.value, end = t.selectionStart, a = pasteAt, b = pasteAt;
+    while (a > 0 && /\s/.test(v[a - 1])) a--;
+    while (b < end && /\s/.test(v[b])) b++;
+    pasteAt = -1;
+    if (a === 0 || b >= end) return;                 // nothing above, or nothing but blanks pasted
+    if ((v.slice(a, b).match(/\n/g) || []).length > 2) t.setRangeText("\n\n", a, b, "preserve");
+  }
+
   // Runs on every edit, in this order.
   function update(e) {
-    if (!e.isComposing) trimTop();
+    if (!e.isComposing) {
+      if (e.inputType === "deleteByCut") afterCut();
+      else if (e.inputType === "insertFromPaste") afterPaste();
+    }
     count();
     try { localStorage.setItem(KEY, t.value); } catch (err) {}
     if (!e.isComposing) follow();
