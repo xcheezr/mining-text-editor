@@ -81,12 +81,12 @@
   }
   trimTop();
 
-  // Keep the cursor's line two thirds of the way down the text box.
+  // The cursor stays where it is on screen while you edit: the text moves around it.
   function lineHeight() { return parseFloat(getComputedStyle(t).lineHeight); }
 
   // Empty scroll space under the text (no characters are added), so the
-  // last line can be scrolled up to the two-thirds mark.
-  function makeRoom() { t.style.paddingBottom = Math.ceil(t.clientHeight / 3) + "px"; }
+  // cursor can stay in place even when it is on the last line.
+  function makeRoom() { t.style.paddingBottom = Math.max(20, Math.ceil(t.clientHeight - lineHeight() * 2)) + "px"; }
 
   // A hidden copy of the text box, used to measure how far down the cursor is.
   var mirror = document.createElement("div");
@@ -109,10 +109,22 @@
     return y;
   }
 
-  // Scroll down or up to put the cursor at two thirds. Near the start of
-  // the text there is nothing to scroll, so the cursor sits higher.
+  // Remember how far down the box the cursor is, just before an edit.
+  var anchorOff = null;
+  function markAnchor() { anchorOff = caretBottom() - t.scrollTop; }
+  t.addEventListener("beforeinput", markAnchor);
+
+  // After an edit, scroll so the cursor is back at the same place on screen.
+  // Without a remembered place, just make sure the cursor is visible.
   function follow() {
-    t.scrollTop = Math.max(0, caretBottom() - t.clientHeight * 2 / 3);
+    if (anchorOff !== null) {
+      t.scrollTop = Math.max(0, caretBottom() - anchorOff);
+      anchorOff = null;
+    } else {
+      var y = caretBottom(), lh = lineHeight();
+      if (y > t.scrollTop + t.clientHeight) t.scrollTop = y - t.clientHeight + lh;
+      else if (y - lh < t.scrollTop) t.scrollTop = Math.max(0, y - lh);
+    }
     lastTop = t.scrollTop;
   }
 
@@ -207,7 +219,7 @@
   var DOUBLE_MS = 500;      // max gap between the two Ctrl presses
   var ctrlAt = 0, ttsRun = 0, ttsAudio = null;
 
-  function langOf(s) { return /[\u3040-\u30ff\u3400-\u9fff]/.test(s) ? "ja" : "en"; }
+  function langOf() { return "ja"; }   // always the Japanese voice
 
   // Google TTS accepts short texts only, so split into pieces of <= 180 chars.
   function chunks(s) {
@@ -378,6 +390,7 @@
     // so extra presses can't push the cursor down again.
     blockEnterUntil = performance.now() + 2000;
     allow(300);
+    markAnchor();
     t.setRangeText("\n", e, pos, "end");
     update({ isComposing: false });
 
@@ -390,6 +403,7 @@
       if (at < para.length) { setStatus("Translation failed: paragraph changed", 4000); return; }
       var ins = "\n" + en, caret = t.selectionStart;
       allow(300);
+      markAnchor();
       t.setRangeText(ins, at, at, "preserve");
       if (caret === at) t.setSelectionRange(at + ins.length, at + ins.length);
       update({ isComposing: false });
