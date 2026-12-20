@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="gt-bridge" content="1">
 <title>Editor</title>
 <meta name="description" content="Minimal text editor with a combined new-notes counter (paragraphs + Anki).">
 <style>
@@ -26,6 +27,7 @@
   }
   #stats .sub { opacity: 0.7; }
   #engines { display: flex; gap: 14px; margin-right: auto; }
+  #engines .cap { opacity: 0.7; }
   #engines label { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
   #engines input { margin: 0; accent-color: var(--ink); cursor: pointer; }
   textarea {
@@ -49,9 +51,9 @@
 <body>
 <div id="stats">
   <span id="engines">
-    <label><input type="checkbox" value="gemini"> Gemini</label>
-    <label><input type="checkbox" value="google"> Google Translate</label>
-    <label><input type="checkbox" value="deepl"> DeepL</label>
+    <span class="cap">Google Translate</span>
+    <label title="The real Google Translate website in the other half of the screen (needs the userscript)"><input type="checkbox" value="site"> Site</label>
+    <label title="Google's web translate endpoint, no setup"><input type="checkbox" value="api"> API</label>
   </span>
   <span id="status"></span>
   <span>New notes: <span id="total">0</span> <span class="sub" id="split"></span></span>
@@ -263,57 +265,19 @@
   var ENTER_MS = 800;       // max gap between Enter presses
   var enterAt = 0, enterCount = 0, blockEnterUntil = 0;
 
-  // Translation uses Gemini (needs a free API key from https://aistudio.google.com/apikey,
-  // asked for once and kept in this browser). Without a key, or if Gemini fails,
-  // it falls back to the plain Google Translate web endpoint.
-  var GEMINI_MODEL = "gemini-flash-latest";   // change to any Gemini model id
-  var GEMINI_KEY_NAME = "simple-editor-gemini-key";
-  var askedForKey = false;
+  // Two ways to translate (the checkboxes at the top):
+  //  "site" = the real Google Translate website open in the other half of the screen,
+  //           driven by the gt-bridge.user.js userscript (same output as the website).
+  //  "api"  = Google's web translate endpoint (no setup, slightly different output).
 
-  function getGeminiKey() {
-    var k = "";
-    try { k = localStorage.getItem(GEMINI_KEY_NAME) || ""; } catch (e) {}
-    if (!k && !askedForKey) {
-      askedForKey = true;   // ask once per page load
-      k = (prompt("Paste a Gemini API key for better translations (get one at aistudio.google.com/apikey).\nCancel to use plain Google Translate.") || "").trim();
-      if (k) { try { localStorage.setItem(GEMINI_KEY_NAME, k); } catch (e) {} }
-    }
-    return k;
-  }
-
-  // Clean up model output: no code fences, no blank lines (it must stay one paragraph).
+  // Clean up output: no code fences, no blank lines (it must stay one paragraph).
   function tidy(s) {
     return s.replace(/\r/g, "").replace(/^```\w*\n?|\n?```$/g, "")
       .split("\n").map(function (l) { return l.trim(); })
       .filter(Boolean).join("\n");
   }
 
-  function geminiTranslate(s, key) {
-    var prompt_ = "Translate the following text into natural, accurate English. " +
-      "Keep the original line breaks: one English line for each source line. " +
-      "Keep punctuation and quotation marks. Output only the translation, nothing else.\n\n" + s;
-    return fetch("https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL +
-      ":generateContent?key=" + encodeURIComponent(key), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt_ }] }],
-        generationConfig: { temperature: 0.2 }
-      })
-    }).then(function (r) {
-      if (r.status === 400 || r.status === 401 || r.status === 403) {
-        try { localStorage.removeItem(GEMINI_KEY_NAME); } catch (e) {}
-        askedForKey = false;
-      }
-      if (!r.ok) throw new Error("gemini " + r.status);
-      return r.json();
-    }).then(function (d) {
-      var parts = d.candidates[0].content.parts;
-      return tidy(parts.map(function (p) { return p.text || ""; }).join(""));
-    });
-  }
-
-  // Fallback: translate line by line so the line breaks survive.
+  // API: translate line by line so the line breaks survive.
   function googleTranslate(s) {
     return Promise.all(s.split("\n").map(function (line) {
       if (!line.trim()) return "";
@@ -324,45 +288,54 @@
     })).then(function (lines) { return tidy(lines.join("\n")); });
   }
 
-  // DeepL (needs a DeepL API key; the free plan's keys end in ":fx").
-  // NOTE: DeepL's API doesn't allow calls straight from a web page (no CORS), so this
-  // usually only works if you set DEEPL_URL to your own proxy. Otherwise it falls back.
-  var DEEPL_URL = "";   // optional: your proxy URL that forwards to DeepL's /v2/translate
-  var DEEPL_KEY_NAME = "simple-editor-deepl-key";
-  var askedForDeepl = false;
+  // Site: talk to the userscript, which relays the text to the Google Translate tab.
+  var BRIDGE_TIMEOUT = 25000;
+  var bridgeReady = false, bridgeId = 0, bridgePending = {};
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (!d || typeof d !== "object") return;
+    if (d.gtBridge === "ready") { bridgeReady = true; return; }
+    if (d.gtBridge !== "response") return;
+    var p = bridgePending[d.id];
+    if (!p) return;
+    delete bridgePending[d.id];
+    clearTimeout(p.timer);
+    if (d.error) p.reject(new Error(d.error)); else p.resolve(d.text);
+  });
+  window.postMessage({ gtBridge: "ping" }, "*");
 
-  function getDeepLKey() {
-    var k = "";
-    try { k = localStorage.getItem(DEEPL_KEY_NAME) || ""; } catch (e) {}
-    if (!k && !askedForDeepl) {
-      askedForDeepl = true;
-      k = (prompt("Paste your DeepL API key.\nCancel to use plain Google Translate.") || "").trim();
-      if (k) { try { localStorage.setItem(DEEPL_KEY_NAME, k); } catch (e) {} }
-    }
-    return k;
+  var fallbackNote = "";
+  function waitForBridge() {
+    if (bridgeReady) return Promise.resolve();
+    window.postMessage({ gtBridge: "ping" }, "*");
+    return new Promise(function (resolve, reject) {
+      var n = 0, iv = setInterval(function () {
+        if (bridgeReady) { clearInterval(iv); resolve(); }
+        else if (++n > 15) { clearInterval(iv); reject(new Error("userscript not detected on this page")); }
+      }, 100);
+    });
   }
 
-  function deeplTranslate(s, key) {
-    var url = DEEPL_URL || (/:fx$/.test(key)
-      ? "https://api-free.deepl.com/v2/translate" : "https://api.deepl.com/v2/translate");
-    return fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Authorization": "DeepL-Auth-Key " + key },
-      body: JSON.stringify({ text: [s], target_lang: "EN-US" })
-    }).then(function (r) {
-      if (r.status === 401 || r.status === 403) {
-        try { localStorage.removeItem(DEEPL_KEY_NAME); } catch (e) {}
-        askedForDeepl = false;
-      }
-      if (!r.ok) throw new Error("deepl " + r.status);
-      return r.json();
-    }).then(function (d) { return tidy(d.translations[0].text); });
+  function siteTranslate(s) {
+    return waitForBridge().then(function () { return new Promise(function (resolve, reject) {
+      var id = ++bridgeId;
+      var timer = setTimeout(function () {
+        delete bridgePending[id];
+        reject(new Error("timed out"));
+      }, BRIDGE_TIMEOUT);
+      bridgePending[id] = { resolve: resolve, reject: reject, timer: timer };
+      window.postMessage({ gtBridge: "request", id: id, text: s }, "*");
+    }); }).then(function (out) {
+      out = tidy(out || "");
+      if (!out) throw new Error("empty result");
+      return out;
+    });
   }
 
-  // Which translator is selected (the checkboxes at the top). Exactly one is always on.
+  // Which translator is selected. Exactly one is always on.
   var ENGINE_KEY = "simple-editor-engine";
-  var engine = "gemini";
-  try { engine = localStorage.getItem(ENGINE_KEY) || "gemini"; } catch (e) {}
+  var engine = "site";
+  try { engine = localStorage.getItem(ENGINE_KEY) || "site"; } catch (e) {}
   var engineBoxes = Array.prototype.slice.call(document.querySelectorAll("#engines input"));
   function setEngine(name) {
     engine = name;
@@ -372,18 +345,18 @@
   engineBoxes.forEach(function (b) {
     b.addEventListener("change", function () { setEngine(b.value); t.focus(); });
   });
-  setEngine(engineBoxes.some(function (b) { return b.value === engine; }) ? engine : "gemini");
+  setEngine(engineBoxes.some(function (b) { return b.value === engine; }) ? engine : "site");
+
+  setTimeout(function () {
+    if (engine === "site" && !bridgeReady) setStatus("Site: userscript not detected (see setup)", 8000);
+  }, 2500);
 
   function translate(s) {
-    var key = "", run = null, name = "";
-    if (engine === "gemini") { key = getGeminiKey(); run = geminiTranslate; name = "Gemini"; }
-    else if (engine === "deepl") { key = getDeepLKey(); run = deeplTranslate; name = "DeepL"; }
-    if (!run || !key) return googleTranslate(s);
-    return run(s, key).then(function (out) {
-      if (!out) throw new Error("empty");
-      return out;
-    }).catch(function () {
-      setStatus(name + " failed, using Google Translate…");
+    if (engine !== "site") return googleTranslate(s);
+    return siteTranslate(s).catch(function (err) {
+      fallbackNote = "Site failed (" + err.message + ") - used API";
+      setStatus("Site failed, using API…");
+      console.warn("[gt-bridge]", err.message);
       return googleTranslate(s);
     });
   }
@@ -421,7 +394,7 @@
       if (caret === at) t.setSelectionRange(at + ins.length, at + ins.length);
       update({ isComposing: false });
       blockEnterUntil = Math.max(blockEnterUntil, performance.now() + 500);
-      setStatus("");
+      if (fallbackNote) { setStatus(fallbackNote, 10000); fallbackNote = ""; } else { setStatus(""); }
     }).catch(function () { setStatus("Translation failed", 4000); });
   }
 
