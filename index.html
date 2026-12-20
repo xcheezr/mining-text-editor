@@ -103,10 +103,29 @@
     return y;
   }
 
+  // Make an edit the way typing does, so Ctrl+Z can still undo it. (Changing the text
+  // with setRangeText or .value wipes the browser's undo history, which is why undo
+  // used to stop working after a cut, a paste or a translation.)
+  var editing = false;      // true while the code itself is editing
+  function edit(start, end, text, caret) {
+    t.focus({ preventScroll: true });
+    t.setSelectionRange(start, end);
+    var ok = false;
+    editing = true;
+    try {
+      if (text) ok = document.execCommand("insertText", false, text);
+      else ok = (start === end) || document.execCommand("delete");
+    } catch (err) {}
+    editing = false;
+    if (!ok) t.setRangeText(text, start, end, "end");   // fallback: works, but can't be undone
+    var c = caret === undefined ? start + text.length : caret;
+    t.setSelectionRange(c, c);
+  }
+
   // Remember how far down the box the cursor is, just before an edit.
   var anchorOff = null;
   function markAnchor() { anchorOff = caretBottom() - t.scrollTop; }
-  t.addEventListener("beforeinput", markAnchor);
+  t.addEventListener("beforeinput", function () { if (!editing) markAnchor(); });
 
   // After an edit, scroll so the cursor is back at the same place on screen.
   // Without a remembered place, just make sure the cursor is visible.
@@ -163,14 +182,19 @@
     var v = t.value, p = t.selectionStart, a = p, b = p;
     while (a > 0 && /\s/.test(v[a - 1])) a--;
     while (b < v.length && /\s/.test(v[b])) b++;
-    if ((v.slice(a, b).match(/\n/g) || []).length < 2) return;   // not a whole-line cut
-    t.setRangeText(a === 0 ? "" : "\n", a, b, "end");
+    var run = v.slice(a, b), nl = (run.match(/\n/g) || []).length;
+    // At the very top any leftover blank line goes; elsewhere a blank line between
+    // the two parts goes (two or more newlines in a row).
+    if (nl < (a === 0 ? 1 : 2)) return;
+    // Cut up to the last newline only, so the indentation of the lower line stays.
+    edit(a, a + run.lastIndexOf("\n") + 1, a === 0 ? "" : "\n");
   }
 
   // After Ctrl+V: if there are several blank lines between the text above and the
   // pasted text, reduce them to just one blank line.
   var pasteAt = -1;
   t.addEventListener("beforeinput", function (e) {
+    if (editing) return;
     pasteAt = e.inputType === "insertFromPaste" ? t.selectionStart : -1;
   });
   function afterPaste() {
@@ -180,7 +204,7 @@
     while (b < end && /\s/.test(v[b])) b++;
     pasteAt = -1;
     if (a === 0 || b >= end) return;                 // nothing above, or nothing but blanks pasted
-    if ((v.slice(a, b).match(/\n/g) || []).length > 2) t.setRangeText("\n\n", a, b, "preserve");
+    if ((v.slice(a, b).match(/\n/g) || []).length > 2) edit(a, b, "\n\n", end + 2 - (b - a));
   }
 
   // Runs on every edit, in this order.
@@ -193,7 +217,7 @@
     try { localStorage.setItem(KEY, t.value); } catch (err) {}
     if (!e.isComposing) follow();
   }
-  t.addEventListener("input", update);
+  t.addEventListener("input", function (e) { if (!editing) update(e); });
   t.addEventListener("compositionend", update);
 
   // Only let the text box scroll from the mouse wheel, touch swipes,
@@ -414,7 +438,7 @@
     blockEnterUntil = performance.now() + 2000;
     allow(300);
     markAnchor();
-    t.setRangeText("\n", e, pos, "end");
+    edit(e, pos, "\n");
     update({ isComposing: false });
 
     setStatus("Translating…");
@@ -427,8 +451,7 @@
       var ins = "\n" + en, caret = t.selectionStart;
       allow(300);
       markAnchor();
-      t.setRangeText(ins, at, at, "preserve");
-      if (caret === at) t.setSelectionRange(at + ins.length, at + ins.length);
+      edit(at, at, ins, caret >= at ? caret + ins.length : caret);
       update({ isComposing: false });
       blockEnterUntil = Math.max(blockEnterUntil, performance.now() + 500);
       if (fallbackNote) { setStatus(fallbackNote, 10000); fallbackNote = ""; } else { setStatus(""); }
