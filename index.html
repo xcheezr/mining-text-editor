@@ -320,6 +320,43 @@
     next();
   }
 
+  // ---- Double Alt: read the selected text aloud (Edge TTS, Japanese female) ----
+  // Uses the "Nanami Online (Natural)" voice built into Microsoft Edge.
+  // Other browsers usually don't have it.
+  var altAt = 0, edgeUtterance = null;
+  if (window.speechSynthesis) speechSynthesis.getVoices();   // start loading the voice list
+
+  function nanami() {
+    return speechSynthesis.getVoices().filter(function (v) {
+      return /Nanami.*Online/i.test(v.name) && /^ja/i.test(v.lang);
+    })[0];
+  }
+
+  function speakEdge(text) {
+    stopSpeech();
+    if (!window.speechSynthesis) { setStatus("This browser has no speech support", 5000); return; }
+    var run = ttsRun, list = chunks(text), i = 0, tries = 0;
+
+    function next(voice) {
+      if (run !== ttsRun || i >= list.length) return;
+      var u = new SpeechSynthesisUtterance(list[i++]);
+      u.voice = voice;
+      u.lang = voice.lang;
+      u.onend = function () { next(voice); };
+      u.onerror = function () { if (run === ttsRun) setStatus("Edge voice failed", 5000); };
+      edgeUtterance = u;    // keep a reference so onend still fires
+      speechSynthesis.speak(u);
+    }
+    // The voice list can take a moment to arrive, so retry for 2 seconds.
+    (function start() {
+      if (run !== ttsRun) return;
+      var voice = nanami();
+      if (voice) next(voice);
+      else if (++tries <= 20) setTimeout(start, 100);
+      else setStatus("Nanami voice not found (open in Microsoft Edge)", 6000);
+    })();
+  }
+
   // ---- Triple Enter: translate the paragraph above the cursor ----
   var ENTER_MS = 800;       // max gap between Enter presses
   var enterAt = 0, enterCount = 0, blockEnterUntil = 0;
@@ -462,6 +499,7 @@
     var now = performance.now();
     if (e.key === "Control") {
       if (e.repeat) return;
+      altAt = 0;
       if (now - ctrlAt < DOUBLE_MS && t.selectionStart !== t.selectionEnd) {
         ctrlAt = 0;
         speak(t.value.slice(t.selectionStart, t.selectionEnd));
@@ -470,8 +508,21 @@
       }
       return;
     }
-    if (e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
+    if (e.key === "Alt") {
+      if (t.selectionStart !== t.selectionEnd) e.preventDefault();   // don't jump to the browser menu
+      if (e.repeat) return;
+      ctrlAt = 0;
+      if (now - altAt < DOUBLE_MS && t.selectionStart !== t.selectionEnd) {
+        altAt = 0;
+        speakEdge(t.value.slice(t.selectionStart, t.selectionEnd));
+      } else {
+        altAt = now;
+      }
+      return;
+    }
+    if (e.key === "Shift" || e.key === "Meta") return;
     ctrlAt = 0;
+    altAt = 0;
     if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && now < blockEnterUntil) {
       e.preventDefault();
       return;
@@ -489,7 +540,11 @@
       enterCount = 0;
     }
   });
-  t.addEventListener("pointerdown", function () { enterCount = 0; ctrlAt = 0; });
+  t.addEventListener("keyup", function (e) {
+    if (e.key === "Alt" && t.selectionStart !== t.selectionEnd) e.preventDefault();
+  });
+  t.addEventListener("pointerdown", function () { enterCount = 0; ctrlAt = 0; altAt = 0; });
+  window.addEventListener("blur", function () { ctrlAt = 0; altAt = 0; });   // e.g. Alt+Tab
 
   // The page itself never scrolls.
   window.addEventListener("scroll", function () { window.scrollTo(0, 0); });
