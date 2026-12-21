@@ -26,7 +26,18 @@
     font-variant-numeric: tabular-nums;
   }
   #stats .sub { opacity: 0.7; }
-  #engines { display: flex; gap: 14px; margin-right: auto; }
+  #engines { display: flex; gap: 14px; }
+  #import {
+    margin-right: auto;
+    padding: 0 10px;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  #import:disabled { opacity: 0.5; cursor: default; }
   #engines .cap { opacity: 0.7; }
   #engines label { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
   #engines input { margin: 0; accent-color: var(--ink); cursor: pointer; }
@@ -55,7 +66,8 @@
     <label title="The real Google Translate website in the other half of the screen (needs the userscript)"><input type="checkbox" value="site"> Site</label>
     <label title="Google's web translate endpoint, no setup"><input type="checkbox" value="api"> API</label>
   </span>
-  <span id="status"></span>
+  <button type="button" id="import" title="Add one card per paragraph to the Japanese Youtube deck">Import to Anki</button>
+  <span id="status" role="status"></span>
   <span>New notes: <span id="total">0</span> <span class="sub" id="split"></span></span>
   <span>Lines: <span id="lines">0</span></span>
   <span>Characters: <span id="chars">0</span></span>
@@ -251,6 +263,102 @@
   t.addEventListener("scroll", function () {
     if (performance.now() <= allowUntil) { lastTop = t.scrollTop; }
     else { t.scrollTop = lastTop; }
+  });
+
+  // ---- Import button: one Anki note per paragraph ----
+  var DECK = "Japanese Youtube", NOTE_TYPE = "Japanese Youtube";
+  var FIELDS = ["Target", "Annotation", "ContextText", "ContextTranslation"];
+
+  // A translation line is mostly Latin letters; anything else belongs to the Japanese.
+  function isJapanese(line) { return /[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f々]/.test(line); }
+  function isTranslation(line) {
+    var latin = (line.match(/[A-Za-z]/g) || []).length;
+    var japanese = line.split("").filter(isJapanese).length;
+    return latin > japanese;
+  }
+
+  // Turn one paragraph into note fields (plain text). Returns null if it isn't a card.
+  function parseCard(paragraph) {
+    var lines = paragraph.split("\n").map(function (l) { return l.trim(); }).filter(Boolean);
+    // The vocabulary starts at the first line with = or ＝. Lines after it without
+    // one are the continuation of the item above.
+    var first = lines.findIndex(function (l) { return /[=＝]/.test(l); });
+    var head = first < 0 ? lines : lines.slice(0, first);
+    var vocab = first < 0 ? [] : lines.slice(first);
+    var split = head.findIndex(function (l, i) { return isTranslation(l) && head.slice(0, i).some(isJapanese); });
+    var sentence = (split < 0 ? head : head.slice(0, split)).join("\n");
+    var translation = split < 0 ? "" : head.slice(split).join("\n");
+
+    if (!vocab.length) {
+      return isJapanese(sentence) ? { Target: sentence, Annotation: translation } : null;
+    }
+    var words = vocab.filter(function (l) { return /[=＝]/.test(l); })
+      .map(function (l) { return l.split(/[=＝]/)[0].trim(); })
+      .filter(Boolean);
+    if (!words.length) return null;
+    return { Target: words.join("\u3000"), Annotation: vocab.join("\n"),
+             ContextText: sentence, ContextTranslation: translation };
+  }
+
+  // Anki fields are HTML.
+  function toHtml(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
+  }
+
+  function anki(action, params) {
+    return fetch(ANKI_URL, { method: "POST", body: JSON.stringify({ action: action, version: 6, params: params }) })
+      .catch(function () { throw new Error("Anki is not reachable"); })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (d.error) throw new Error(d.error); return d.result; });
+  }
+
+  var importButton = document.getElementById("import");
+  importButton.addEventListener("click", function () {
+    var paragraphs = t.value.trim().split(/\n\s*\n/).filter(Boolean);
+    var notes = [], sources = [], notCards = 0;
+    paragraphs.forEach(function (p) {
+      var card = parseCard(p);
+      if (!card) { notCards++; console.warn("[anki] not a card:", p); return; }
+      var fields = {};
+      FIELDS.forEach(function (name) { fields[name] = toHtml(card[name] || ""); });
+      sources.push(p);
+      notes.push({ deckName: DECK, modelName: NOTE_TYPE, fields: fields,
+        options: { allowDuplicate: false, duplicateScope: "deck" } });
+    });
+    if (!notes.length) { setStatus("Nothing to import", 4000); t.focus(); return; }
+
+    importButton.disabled = true;
+    setStatus("Importing…");
+    // AnkiConnect silently ignores unknown field names, so check them first.
+    anki("modelFieldNames", { modelName: NOTE_TYPE }).then(function (names) {
+      var missing = FIELDS.filter(function (f) { return names.indexOf(f) < 0; });
+      if (missing.length) throw new Error("note type has no field " + missing.join(", "));
+      return anki("multi", { actions: notes.map(function (n) {
+        return { action: "addNote", version: 6, params: { note: n } };
+      }) });
+    }).then(function (results) {
+      var added = 0, duplicates = 0, failed = 0, reason = "";
+      results.forEach(function (r, i) {
+        if (!r.error) added++;
+        else if (/duplicate/i.test(r.error)) duplicates++;
+        else {
+          failed++;
+          reason = r.error;
+          console.warn("[anki]", r.error, sources[i]);
+        }
+      });
+      var msg = "Added " + added + (added === 1 ? " card" : " cards");
+      if (duplicates) msg += ", " + duplicates + " already in deck";
+      if (notCards) msg += ", " + notCards + " not a card";
+      if (failed) msg += ", " + failed + " failed (" + reason + ")";
+      setStatus(msg, 15000);
+      refreshAnki();
+    }).catch(function (err) {
+      setStatus("Import failed: " + err.message, 10000);
+    }).then(function () {
+      importButton.disabled = false;
+      t.focus();
+    });
   });
 
   // ---- Small status message in the top bar ----
