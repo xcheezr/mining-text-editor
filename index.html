@@ -321,40 +321,40 @@
   }
 
   // ---- Double Alt: read the selected text aloud (Edge TTS, Japanese female) ----
-  // Uses the "Nanami Online (Natural)" voice built into Microsoft Edge.
-  // Other browsers usually don't have it.
-  var altAt = 0, edgeUtterance = null;
-  if (window.speechSynthesis) speechSynthesis.getVoices();   // start loading the voice list
+  // Needs the gt-bridge userscript (1.5+) and tts_server.py running on this computer.
+  var altAt = 0, edgeId = 0, edgeWaiting = null;
 
-  function nanami() {
-    return speechSynthesis.getVoices().filter(function (v) {
-      return /Nanami.*Online/i.test(v.name) && /^ja/i.test(v.lang);
-    })[0];
-  }
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (!d || d.ttsBridge !== "response") return;
+    if (edgeWaiting && edgeWaiting.id === d.id) edgeWaiting.handle(d);
+  });
 
   function speakEdge(text) {
     stopSpeech();
-    if (!window.speechSynthesis) { setStatus("This browser has no speech support", 5000); return; }
-    var run = ttsRun, list = chunks(text), i = 0, tries = 0;
+    var run = ttsRun, list = chunks(text), i = 0;
 
-    function next(voice) {
+    function next() {
       if (run !== ttsRun || i >= list.length) return;
-      var u = new SpeechSynthesisUtterance(list[i++]);
-      u.voice = voice;
-      u.lang = voice.lang;
-      u.onend = function () { next(voice); };
-      u.onerror = function () { if (run === ttsRun) setStatus("Edge voice failed", 5000); };
-      edgeUtterance = u;    // keep a reference so onend still fires
-      speechSynthesis.speak(u);
+      var id = ++edgeId;
+      var noScript = setTimeout(function () {
+        if (run === ttsRun) setStatus("TTS userscript not detected", 6000);
+      }, 1500);
+      edgeWaiting = { id: id, handle: function (d) {
+        clearTimeout(noScript);
+        if (run !== ttsRun) return;
+        if (d.error) { setStatus("Edge TTS: " + d.error, 8000); return; }
+        if (!d.audio) return;                       // just the "I'm here" reply
+        var a = new Audio(d.audio);
+        ttsAudio = a;
+        a.onended = next;
+        a.play().catch(function () {
+          if (run === ttsRun) setStatus("Edge TTS: could not play audio", 6000);
+        });
+      } };
+      window.postMessage({ ttsBridge: "request", id: id, text: list[i++] }, "*");
     }
-    // The voice list can take a moment to arrive, so retry for 2 seconds.
-    (function start() {
-      if (run !== ttsRun) return;
-      var voice = nanami();
-      if (voice) next(voice);
-      else if (++tries <= 20) setTimeout(start, 100);
-      else setStatus("Nanami voice not found (open in Microsoft Edge)", 6000);
-    })();
+    next();
   }
 
   // ---- Triple Enter: translate the paragraph above the cursor ----
