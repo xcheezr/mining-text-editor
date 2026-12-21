@@ -262,101 +262,6 @@
     if (ms) statusTimer = setTimeout(function () { s.textContent = ""; }, ms);
   }
 
-  // ---- Double Ctrl: read the selected text aloud (Google TTS) ----
-  var DOUBLE_MS = 500;      // max gap between the two Ctrl presses
-  var ctrlAt = 0, ttsRun = 0, ttsAudio = null;
-
-  function langOf() { return "ja"; }   // always the Japanese voice
-
-  // Google TTS accepts short texts only, so split into pieces of <= 180 chars.
-  function chunks(s) {
-    var parts = s.replace(/\s+/g, " ").match(/[^。！？!?.]+[。！？!?.]*/g) || [s];
-    var out = [], cur = "";
-    parts.forEach(function (p) {
-      while (p.length > 180) {
-        if (cur) { out.push(cur); cur = ""; }
-        out.push(p.slice(0, 180));
-        p = p.slice(180);
-      }
-      if ((cur + p).length > 180) { out.push(cur); cur = p; } else { cur += p; }
-    });
-    if (cur) out.push(cur);
-    return out.map(function (x) { return x.trim(); }).filter(Boolean);
-  }
-
-  function stopSpeech() {
-    ttsRun++;
-    if (ttsAudio) { ttsAudio.pause(); ttsAudio = null; }
-    if (window.speechSynthesis) speechSynthesis.cancel();
-  }
-
-  function speak(text) {
-    stopSpeech();
-    var run = ttsRun, lang = langOf(text), list = chunks(text), i = 0;
-
-    // Fallback to the browser's own voice if Google's audio can't load.
-    function fallback(piece, next) {
-      if (!window.speechSynthesis) return;
-      var u = new SpeechSynthesisUtterance(piece);
-      u.lang = lang === "ja" ? "ja-JP" : "en-US";
-      u.onend = next; u.onerror = next;
-      speechSynthesis.speak(u);
-    }
-    function next() {
-      if (run !== ttsRun || i >= list.length) return;
-      var piece = list[i++], failed = false;
-      var a = new Audio("https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=" +
-        lang + "&q=" + encodeURIComponent(piece));
-      ttsAudio = a;
-      function fail() {
-        if (failed || run !== ttsRun) return;
-        failed = true;
-        fallback(piece, next);
-      }
-      a.onended = next;
-      a.onerror = fail;
-      a.play().catch(fail);
-    }
-    next();
-  }
-
-  // ---- Double Alt: read the selected text aloud (Edge TTS, Japanese female) ----
-  // Needs the gt-bridge userscript (1.5+) and tts_server.py running on this computer.
-  var altAt = 0, edgeId = 0, edgeWaiting = null;
-
-  window.addEventListener("message", function (e) {
-    var d = e.data;
-    if (!d || d.ttsBridge !== "response") return;
-    if (edgeWaiting && edgeWaiting.id === d.id) edgeWaiting.handle(d);
-  });
-
-  function speakEdge(text) {
-    stopSpeech();
-    var run = ttsRun, list = chunks(text), i = 0;
-
-    function next() {
-      if (run !== ttsRun || i >= list.length) return;
-      var id = ++edgeId;
-      var noScript = setTimeout(function () {
-        if (run === ttsRun) setStatus("TTS userscript not detected", 6000);
-      }, 1500);
-      edgeWaiting = { id: id, handle: function (d) {
-        clearTimeout(noScript);
-        if (run !== ttsRun) return;
-        if (d.error) { setStatus("Edge TTS: " + d.error, 8000); return; }
-        if (!d.audio) return;                       // just the "I'm here" reply
-        var a = new Audio(d.audio);
-        ttsAudio = a;
-        a.onended = next;
-        a.play().catch(function () {
-          if (run === ttsRun) setStatus("Edge TTS: could not play audio", 6000);
-        });
-      } };
-      window.postMessage({ ttsBridge: "request", id: id, text: list[i++] }, "*");
-    }
-    next();
-  }
-
   // ---- Triple Enter: translate the paragraph above the cursor ----
   var ENTER_MS = 800;       // max gap between Enter presses
   var enterAt = 0, enterCount = 0, blockEnterUntil = 0;
@@ -497,32 +402,8 @@
 
   t.addEventListener("keydown", function (e) {
     var now = performance.now();
-    if (e.key === "Control") {
-      if (e.repeat) return;
-      altAt = 0;
-      if (now - ctrlAt < DOUBLE_MS && t.selectionStart !== t.selectionEnd) {
-        ctrlAt = 0;
-        speak(t.value.slice(t.selectionStart, t.selectionEnd));
-      } else {
-        ctrlAt = now;
-      }
-      return;
-    }
-    if (e.key === "Alt") {
-      if (t.selectionStart !== t.selectionEnd) e.preventDefault();   // don't jump to the browser menu
-      if (e.repeat) return;
-      ctrlAt = 0;
-      if (now - altAt < DOUBLE_MS && t.selectionStart !== t.selectionEnd) {
-        altAt = 0;
-        speakEdge(t.value.slice(t.selectionStart, t.selectionEnd));
-      } else {
-        altAt = now;
-      }
-      return;
-    }
-    if (e.key === "Shift" || e.key === "Meta") return;
-    ctrlAt = 0;
-    altAt = 0;
+    // Modifier keys alone don't interrupt a run of Enter presses.
+    if (e.key === "Control" || e.key === "Alt" || e.key === "Shift" || e.key === "Meta") return;
     if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && now < blockEnterUntil) {
       e.preventDefault();
       return;
@@ -540,11 +421,7 @@
       enterCount = 0;
     }
   });
-  t.addEventListener("keyup", function (e) {
-    if (e.key === "Alt" && t.selectionStart !== t.selectionEnd) e.preventDefault();
-  });
-  t.addEventListener("pointerdown", function () { enterCount = 0; ctrlAt = 0; altAt = 0; });
-  window.addEventListener("blur", function () { ctrlAt = 0; altAt = 0; });   // e.g. Alt+Tab
+  t.addEventListener("pointerdown", function () { enterCount = 0; });
 
   // The page itself never scrolls.
   window.addEventListener("scroll", function () { window.scrollTo(0, 0); });
