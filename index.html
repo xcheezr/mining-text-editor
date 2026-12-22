@@ -290,15 +290,60 @@
     var translation = split < 0 ? "" : head.slice(split).join("\n");
 
     if (!vocab.length) {
-      return isJapanese(sentence) ? { Target: sentence, Annotation: translation } : null;
+      return isJapanese(sentence) ? { kind: "sentence", Target: sentence, Annotation: translation } : null;
     }
     var words = vocab.filter(function (l) { return /[=＝]/.test(l); })
       .map(function (l) { return l.split(/[=＝]/)[0].trim(); })
       .filter(Boolean);
     if (!words.length) return null;
-    return { Target: words.join("\u3000"), Annotation: vocab.join("\n"),
+    return { kind: "vocab", words: words, Target: words.join("\u3000"), Annotation: vocab.join("\n"),
              ContextText: sentence, ContextTranslation: translation };
   }
+
+  // The paragraphs of the text, with where each one is.
+  function paragraphList() {
+    var parts = t.value.split(/(\n\s*\n)/), list = [], offset = 0;
+    parts.forEach(function (part, i) {
+      var text = part.trim();
+      if (i % 2 === 0 && text) {
+        var start = offset + part.length - part.replace(/^\s+/, "").length;
+        list.push({ text: text, start: start, end: start + text.length });
+      }
+      offset += part.length;
+    });
+    return list;
+  }
+
+  // A sentence card followed by a vocabulary card without a sentence, where a word of that
+  // vocabulary is in the sentence: most likely one vocabulary card with a blank line by mistake.
+  function findSplitCards(list) {
+    var found = [];
+    list.forEach(function (p, i) {
+      var next = list[i + 1];
+      if (!next) return;
+      var a = parseCard(p.text), b = parseCard(next.text);
+      if (!a || !b || a.kind !== "sentence" || b.kind !== "vocab" || b.ContextText) return;
+      var sentence = a.Target.replace(/\s+/g, "");
+      if (b.words.some(function (w) { return sentence.indexOf(w.replace(/\s+/g, "")) >= 0; })) {
+        found.push({ start: p.start, end: next.end, key: p.text + "\n\n" + next.text });
+      }
+    });
+    return found;
+  }
+
+  // Select a range of the text and scroll it into view, near the top of the box.
+  function reveal(start, end) {
+    allow(1000);
+    t.focus({ preventScroll: true });
+    t.setSelectionRange(start, start);
+    var y = caretBottom();
+    t.setSelectionRange(start, end);
+    t.scrollTop = Math.max(0, y - lineHeight() * 4);
+    lastTop = t.scrollTop;
+  }
+
+  var warned = null;               // the pair shown by the last warning
+  var ignored = {};                // pairs the person left as they are
 
   // Anki fields are HTML.
   function toHtml(s) {
@@ -341,7 +386,24 @@
 
   var importButton = document.getElementById("import");
   importButton.addEventListener("click", function () {
-    var paragraphs = t.value.trim().split(/\n\s*\n/).filter(Boolean);
+    var list = paragraphList();
+    var paragraphs = list.map(function (p) { return p.text; });
+
+    // Pressing Import again with a pair untouched means: keep them as separate cards.
+    var split = findSplitCards(list);
+    if (warned) {
+      if (split.some(function (s) { return s.key === warned; })) ignored[warned] = true;
+      warned = null;
+    }
+    var open = split.filter(function (s) { return !ignored[s.key]; });
+    if (open.length) {
+      warned = open[0].key;
+      reveal(open[0].start, open[0].end);
+      setStatus("Nothing imported. These look like one vocabulary card split by a blank line" +
+        (open.length > 1 ? " (1 of " + open.length + ")" : "") +
+        ". Remove the blank line, or press Import again to keep them separate.", 30000);
+      return;
+    }
     var notes = [], sources = [], notCards = 0;
     paragraphs.forEach(function (p) {
       var card = parseCard(p);
