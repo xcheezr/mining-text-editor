@@ -27,8 +27,11 @@
   }
   #stats .sub { opacity: 0.7; }
   #engines { display: flex; gap: 14px; }
-  #import {
-    margin-right: auto;
+  #import-group { margin-right: auto; display: flex; align-items: center; gap: 8px; }
+  #review { display: flex; align-items: center; gap: 4px; }
+  #review[hidden] { display: none; }
+  #review-count { margin-right: 2px; }
+  #import, #review button {
     padding: 0 10px;
     font: inherit;
     color: inherit;
@@ -37,6 +40,7 @@
     border-radius: 4px;
     cursor: pointer;
   }
+  #review button { padding: 0 8px; }
   #import:disabled { opacity: 0.5; cursor: default; }
   #engines .cap { opacity: 0.7; }
   #engines label { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
@@ -66,7 +70,15 @@
     <label title="The real Google Translate website in the other half of the screen (needs the userscript)"><input type="checkbox" value="site"> Site</label>
     <label title="Google's web translate endpoint, no setup"><input type="checkbox" value="api"> API</label>
   </span>
-  <button type="button" id="import" title="Move each paragraph into the Japanese Youtube deck as a card">Import to Anki</button>
+  <span id="import-group">
+    <button type="button" id="import" title="Move each paragraph into the Japanese Youtube deck as a card">Import to Anki</button>
+    <span id="review" hidden>
+      <span id="review-count" aria-live="polite"></span>
+      <button type="button" id="review-prev" title="Previous" aria-label="Previous">&lsaquo;</button>
+      <button type="button" id="review-next" title="Next" aria-label="Next">&rsaquo;</button>
+      <button type="button" id="review-ignore" title="Keep these as separate cards">Ignore</button>
+    </span>
+  </span>
   <span id="status" role="status"></span>
   <span>New notes: <span id="total">0</span> <span class="sub" id="split"></span></span>
   <span>Lines: <span id="lines">0</span></span>
@@ -269,13 +281,10 @@
   var DECK = "Japanese Youtube", NOTE_TYPE = "Japanese Youtube";
   var FIELDS = ["Target", "Annotation", "ContextText", "ContextTranslation"];
 
-  // A translation line is mostly Latin letters; anything else belongs to the Japanese.
+  // A line with any Japanese character is Japanese, however many Latin letters it has.
+  // A translation line has letters but no Japanese. (Punctuation alone stays with the line above.)
   function isJapanese(line) { return /[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f々]/.test(line); }
-  function isTranslation(line) {
-    var latin = (line.match(/[A-Za-z]/g) || []).length;
-    var japanese = line.split("").filter(isJapanese).length;
-    return latin > japanese;
-  }
+  function isTranslation(line) { return !isJapanese(line) && /[A-Za-z\u00c0-\u024f]/.test(line); }
 
   // Turn one paragraph into note fields (plain text). Returns null if it isn't a card.
   function parseCard(paragraph) {
@@ -342,8 +351,42 @@
     lastTop = t.scrollTop;
   }
 
-  var warned = null;               // the pair shown by the last warning
+  // Review of the places that look like a mistake: previous, next, ignore.
   var ignored = {};                // pairs the person left as they are
+  var reviewing = false, reviewIndex = 0;
+  var reviewBox = document.getElementById("review");
+
+  function openChecks() { return findSplitCards(paragraphList()).filter(function (s) { return !ignored[s.key]; }); }
+
+  // Update the counter (and go to the current place if asked). Returns the open places.
+  function refreshReview(go) {
+    var open = openChecks();
+    if (!open.length) {
+      if (reviewing) setStatus("Nothing left to check. Press Import to import.", 8000);
+      reviewBox.hidden = true;
+      reviewing = false;
+      return open;
+    }
+    reviewIndex = Math.min(reviewIndex, open.length - 1);
+    document.getElementById("review-count").textContent = (reviewIndex + 1) + "/" + open.length;
+    reviewBox.hidden = false;
+    if (go) reveal(open[reviewIndex].start, open[reviewIndex].end);
+    return open;
+  }
+  function step(by) {
+    var n = openChecks().length;
+    if (!n) return refreshReview(false);
+    reviewIndex = (reviewIndex + by + n) % n;
+    refreshReview(true);
+  }
+  document.getElementById("review-prev").addEventListener("click", function () { step(-1); });
+  document.getElementById("review-next").addEventListener("click", function () { step(1); });
+  document.getElementById("review-ignore").addEventListener("click", function () {
+    var open = openChecks();
+    if (open.length) ignored[open[Math.min(reviewIndex, open.length - 1)].key] = true;
+    refreshReview(true);
+  });
+  t.addEventListener("input", function () { if (reviewing) refreshReview(false); });
 
   // Anki fields are HTML.
   function toHtml(s) {
@@ -389,21 +432,14 @@
     var list = paragraphList();
     var paragraphs = list.map(function (p) { return p.text; });
 
-    // Pressing Import again with a pair untouched means: keep them as separate cards.
-    var split = findSplitCards(list);
-    if (warned) {
-      if (split.some(function (s) { return s.key === warned; })) ignored[warned] = true;
-      warned = null;
-    }
-    var open = split.filter(function (s) { return !ignored[s.key]; });
-    if (open.length) {
-      warned = open[0].key;
-      reveal(open[0].start, open[0].end);
-      setStatus("Nothing imported. These look like one vocabulary card split by a blank line" +
-        (open.length > 1 ? " (1 of " + open.length + ")" : "") +
-        ". Remove the blank line, or press Import again to keep them separate.", 30000);
+    // Possible vocabulary cards split by a blank line: import nothing until they are dealt with.
+    reviewIndex = 0;
+    reviewing = true;
+    if (refreshReview(true).length) {
+      setStatus("Nothing imported. The selected text may be one card: remove the blank line, or ignore it.", 30000);
       return;
     }
+    reviewing = false;
     var notes = [], sources = [], notCards = 0;
     paragraphs.forEach(function (p) {
       var card = parseCard(p);
