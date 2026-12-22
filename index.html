@@ -27,9 +27,8 @@
   }
   #stats .sub { opacity: 0.7; }
   #engines { display: flex; gap: 14px; }
-  #import-group { margin-right: auto; display: flex; gap: 8px; }
-  #show-report[hidden] { display: none; }
-  #import, #show-report, #report button {
+  #import {
+    margin-right: auto;
     padding: 0 10px;
     font: inherit;
     color: inherit;
@@ -39,24 +38,6 @@
     cursor: pointer;
   }
   #import:disabled { opacity: 0.5; cursor: default; }
-  #report {
-    position: fixed; right: 16px; bottom: 16px; z-index: 10;
-    display: flex; flex-direction: column;
-    width: min(440px, calc(100% - 32px)); max-height: 70vh;
-    background: var(--bg); color: var(--ink);
-    border: 1px solid #8888; border-radius: 8px; box-shadow: 0 6px 24px #0004;
-    font: 0.875rem system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  }
-  #report[hidden], #report button[hidden] { display: none; }
-  #report header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #8884; }
-  #report-summary { margin-right: auto; font-weight: 600; }
-  #report ul { margin: 0; padding: 0; list-style: none; overflow-y: auto; }
-  #report li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; padding: 8px 12px; border-bottom: 1px solid #8883; }
-  #report li.attention, #report li.retry { border-left: 3px solid #e0901a; }
-  #report .title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  #report .state { opacity: 0.7; }
-  #report .detail { grid-column: 1; opacity: 0.7; white-space: pre-line; overflow-wrap: anywhere; }
-  #report li button { grid-column: 2; grid-row: 2; align-self: start; }
   #engines .cap { opacity: 0.7; }
   #engines label { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
   #engines input { margin: 0; accent-color: var(--ink); cursor: pointer; }
@@ -85,24 +66,13 @@
     <label title="The real Google Translate website in the other half of the screen (needs the userscript)"><input type="checkbox" value="site"> Site</label>
     <label title="Google's web translate endpoint, no setup"><input type="checkbox" value="api"> API</label>
   </span>
-  <span id="import-group">
-    <button type="button" id="import" title="Move each paragraph into the Japanese Youtube deck as a card">Import to Anki</button>
-    <button type="button" id="show-report" hidden>Note status</button>
-  </span>
+  <button type="button" id="import" title="Move each paragraph into the Japanese Youtube deck as a card">Import to Anki</button>
   <span id="status" role="status"></span>
   <span>New notes: <span id="total">0</span> <span class="sub" id="split"></span></span>
   <span>Lines: <span id="lines">0</span></span>
   <span>Characters: <span id="chars">0</span></span>
 </div>
 <textarea id="t" placeholder="Type or paste text here" autofocus></textarea>
-<section id="report" aria-label="Note status" hidden>
-  <header>
-    <span id="report-summary" role="status"></span>
-    <button type="button" id="report-retry" hidden>Retry</button>
-    <button type="button" id="report-close">Close</button>
-  </header>
-  <ul id="report-list"></ul>
-</section>
 <script>
   var t = document.getElementById("t");
   var KEY = "simple-editor-text";
@@ -361,119 +331,28 @@
     update({ isComposing: false });
   }
 
-  // ---- Note status window, and note_perfector (run by tts_server.py) ----
+  // tts_server.py opens a console window that runs note_perfector on the new notes.
   var PERFECT_URL = "http://127.0.0.1:5050/perfect";
-  var LABELS = { waiting: "Waiting", working: "Working…", ok: "Ready", attention: "Needs attention",
-                 retry: "Not finished" };
-  var rows = [], perfecting = false;
-  var report = document.getElementById("report");
-  var reportButton = document.getElementById("show-report");
-  var retryButton = document.getElementById("report-retry");
-
-  function element(tag, cls, text) {
-    var el = document.createElement(tag);
-    el.className = cls;
-    el.textContent = text;
-    return el;
+  function perfect(ids) {
+    return fetch(PERFECT_URL, { method: "POST", headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ ids: ids }) })
+      .then(function (r) { if (!r.ok) throw new Error("error " + r.status); });
   }
-
-  function renderReport() {
-    var list = document.getElementById("report-list");
-    var top = list.scrollTop, look = 0, left = 0;
-    list.textContent = "";
-    rows.forEach(function (row) {
-      if (row.state === "attention" || row.state === "retry") look++;
-      if (row.state === "waiting" || row.state === "working") left++;
-      var li = element("li", row.state, "");
-      li.appendChild(element("span", "title", row.title));
-      li.appendChild(element("span", "state", LABELS[row.state]));
-      li.appendChild(element("span", "detail", row.detail));
-      if (row.id) {
-        var open = element("button", "", "Open");
-        open.type = "button";
-        open.title = "Show this note in Anki";
-        open.onclick = function () {
-          anki("guiBrowse", { query: "nid:" + row.id }).catch(function (err) { setStatus(err.message, 5000); });
-        };
-        li.appendChild(open);
-      }
-      list.appendChild(li);
-    });
-    list.scrollTop = top;
-    document.getElementById("report-summary").textContent =
-      (left ? "Working, " + left + " left" : "Done") + " · " +
-      (look ? look + (look === 1 ? " needs" : " need") + " attention" : "no problems" + (left ? " so far" : ""));
-    retryButton.hidden = perfecting || !rows.some(function (r) { return r.state === "retry"; });
-  }
-
-  // One note at a time, so the window shows progress.
-  function perfectNotes() {
-    var queue = rows.filter(function (r) { return r.state === "waiting"; });
-    var offline = false;
-    perfecting = true;
-    importButton.disabled = true;
-    return queue.reduce(function (chain, row) {
-      return chain.then(function () {
-        if (offline) { row.state = "retry"; row.detail = offline; return; }
-        row.state = "working";
-        renderReport();
-        return fetch(PERFECT_URL, { method: "POST", headers: { "Content-Type": "application/json" },
-                                    body: JSON.stringify({ id: row.id }) })
-          .then(function (r) {
-            if (!r.ok) throw new Error("helper answered " + r.status);
-            return r.json();
-          })
-          .then(function (result) {
-            row.state = result.state;
-            row.detail = result.messages.join("\n");
-          })
-          .catch(function (err) {
-            offline = "Card added, but the helper did not work (" + err.message +
-              "). Check that Editor TTS is running and up to date.";
-            row.state = "retry";
-            row.detail = offline;
-          });
-      });
-    }, Promise.resolve()).then(function () {
-      perfecting = false;
-      importButton.disabled = false;
-      renderReport();
-    });
-  }
-
-  reportButton.addEventListener("click", function () { report.hidden = !report.hidden; });
-  document.getElementById("report-close").addEventListener("click", function () { report.hidden = true; t.focus(); });
-  retryButton.addEventListener("click", function () {
-    rows.forEach(function (r) { if (r.state === "retry") { r.state = "waiting"; r.detail = ""; } });
-    perfectNotes();
-  });
-
-  function title(paragraph) { return paragraph.trim().split("\n")[0]; }
 
   var importButton = document.getElementById("import");
   importButton.addEventListener("click", function () {
     var paragraphs = t.value.trim().split(/\n\s*\n/).filter(Boolean);
-    var notes = [], sources = [], notCards = 0, rejected = [];
+    var notes = [], sources = [], notCards = 0;
     paragraphs.forEach(function (p) {
       var card = parseCard(p);
-      if (!card) {
-        notCards++;
-        rejected.push({ state: "attention", title: title(p), detail: "Not a card, left in the editor" });
-        return;
-      }
+      if (!card) { notCards++; console.warn("[anki] not a card:", p); return; }
       var fields = {};
       FIELDS.forEach(function (name) { fields[name] = toHtml(card[name] || ""); });
       sources.push(p);
       notes.push({ deckName: DECK, modelName: NOTE_TYPE, fields: fields,
         options: { allowDuplicate: false, duplicateScope: "deck" } });
     });
-    if (!notes.length) {
-      // Keep the window of an earlier import unless there is something new to show.
-      if (rejected.length) { rows = rejected; report.hidden = reportButton.hidden = false; renderReport(); }
-      setStatus("Nothing to import", 4000);
-      t.focus();
-      return;
-    }
+    if (!notes.length) { setStatus("Nothing to import", 4000); t.focus(); return; }
 
     importButton.disabled = true;
     setStatus("Importing…");
@@ -485,18 +364,14 @@
         return { action: "addNote", version: 6, params: { note: n } };
       }) });
     }).then(function (results) {
-      var added = 0, duplicates = 0, failed = 0, reason = "", done = [];
-      rows = [];
+      var added = 0, duplicates = 0, failed = 0, reason = "", done = [], ids = [];
       results.forEach(function (r, i) {
-        var row = { state: "attention", title: title(sources[i]), detail: "" };
-        rows.push(row);
-        if (!r.error) row.state = "waiting", row.id = r.result;
-        else row.detail = "Not added, left in the editor: " + r.error;
-        if (!r.error) { added++; done.push(sources[i].trim()); }
+        if (!r.error) { added++; ids.push(r.result); done.push(sources[i].trim()); }
         else if (/duplicate/i.test(r.error)) duplicates++;
         else {
           failed++;
           reason = r.error;
+          console.warn("[anki]", r.error, sources[i]);
         }
       });
       var msg = "Added " + added + (added === 1 ? " card" : " cards");
@@ -505,11 +380,13 @@
       if (failed) msg += ", " + failed + " failed (" + reason + ")";
       removeParagraphs(done);
       setStatus(msg, 15000);
-      rows = rows.concat(rejected);
-      report.hidden = reportButton.hidden = false;
-      renderReport();
       refreshAnki();
-      return perfectNotes();
+      if (!ids.length) return;
+      return perfect(ids).catch(function (err) {
+        // Stays on screen: the cards exist but have no audio or stroke order yet.
+        setStatus(msg + ". note_perfector did NOT run (" + err.message + "): " +
+          "run EdgeTTS.ps1 -Install again, then run note_perfector.py once for these cards.");
+      });
     }).catch(function (err) {
       setStatus("Import failed: " + err.message, 10000);
     }).then(function () {
