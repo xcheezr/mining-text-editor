@@ -384,8 +384,9 @@
       if (!ids.length) return;
       return perfect(ids).catch(function (err) {
         // Stays on screen: the cards exist but have no audio or stroke order yet.
-        setStatus(msg + ". note_perfector did NOT run (" + err.message + "): " +
-          "run EdgeTTS.ps1 -Install again, then run note_perfector.py once for these cards.");
+        setStatus(msg + ". note_perfector did NOT run (" + err.message + "). Is Editor TTS running " +
+          "and updated (EdgeTTS.ps1 -Install)? If Chrome asked to allow local network access, choose Allow. " +
+          "The cards are in Anki; run note_perfector.py once to finish them.");
       });
     }).catch(function (err) {
       setStatus("Import failed: " + err.message, 10000);
