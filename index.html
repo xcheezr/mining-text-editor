@@ -28,6 +28,8 @@
   #stats .sub { opacity: 0.7; }
   #engines { display: flex; gap: 14px; }
   #import-group { margin-right: auto; display: flex; align-items: center; gap: 8px; }
+  #shutdown-label { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+  #shutdown { margin: 0; accent-color: var(--ink); cursor: pointer; }
   #review { display: flex; align-items: center; gap: 4px; }
   #review[hidden] { display: none; }
   #review-count { margin-right: 2px; }
@@ -72,6 +74,9 @@
   </span>
   <span id="import-group">
     <button type="button" id="import" title="Move each paragraph into the Japanese Youtube deck as a card">Import to Anki</button>
+    <label id="shutdown-label" title="After importing, perfecting the notes and syncing Anki, shut the computer down (once)">
+      <input type="checkbox" id="shutdown"> Shut down after
+    </label>
     <span id="review" hidden>
       <span id="review-count" aria-live="polite"></span>
       <button type="button" id="review-prev" title="Previous" aria-label="Previous">&lsaquo;</button>
@@ -421,13 +426,14 @@
 
   // tts_server.py opens a console window that runs note_perfector on the new notes.
   var PERFECT_URL = "http://127.0.0.1:5050/perfect";
-  function perfect(ids) {
+  function perfect(shutdown) {
     return fetch(PERFECT_URL, { method: "POST", headers: { "Content-Type": "application/json" },
-                                body: JSON.stringify({ ids: ids }) })
+                                body: JSON.stringify({ shutdown: shutdown }) })
       .then(function (r) { if (!r.ok) throw new Error("error " + r.status); });
   }
 
   var importButton = document.getElementById("import");
+  var shutdownBox = document.getElementById("shutdown");
   importButton.addEventListener("click", function () {
     var list = paragraphList();
     var paragraphs = list.map(function (p) { return p.text; });
@@ -479,8 +485,11 @@
       removeParagraphs(done);
       setStatus(msg, 15000);
       refreshAnki();
-      if (!ids.length) return;
-      return perfect(ids).catch(function (err) {
+      var shutdown = shutdownBox.checked;
+      if (!added && !shutdown) return;
+      return perfect(shutdown).then(function () {
+        shutdownBox.checked = false;      // once only: never shut down by surprise next time
+      }).catch(function (err) {
         // Stays on screen: the cards exist but have no audio or stroke order yet.
         setStatus(msg + ". note_perfector did NOT run (" + err.message + "). Is Editor TTS running " +
           "and updated (EdgeTTS.ps1 -Install)? If Chrome asked to allow local network access, choose Allow. " +
